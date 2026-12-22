@@ -7,7 +7,7 @@
 // - Writes `cachebust.js`, which holds those hashes and versions and `withCacheBust(path)`, for addresses a page builds while it runs.
 // - Points every address a page, a stylesheet, or a web app manifest names at its versioned copy.
 // - Gives each page that runs module scripts an import map, so the modules those scripts import load versioned too.
-// - Publishes again the scripts of each version the site served in the last day, from the last publish's kept copy, so a page left open across a publish still loads each module it imports later, and writes this publish's kept copy.
+// - Publishes again each copy of a script the site served in the last day, from the last publish's kept copy, so a page left open across a publish still loads each module it imports later, and writes this publish's kept copy.
 // - Adds one `_headers` rule for each version folder, letting browsers keep everything in it for a year.
 // - Warns about a script that names a site file in a load without `withCacheBust`, since that address would carry no version.
 // Reads its settings from environment variables (see the settings region), and uses only Node's own modules.
@@ -19,7 +19,7 @@
 // #region dependencies
 const {createHash}
 	= require('node:crypto');
-const {copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync}
+const {copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync}
 	= require('node:fs');
 const {dirname, join, posix}
 	= require('node:path');
@@ -85,20 +85,40 @@ const PAGES_SETTINGS_FILES
 const RUNTIME_FILE
 	= 'cachebust.js';
 
-// - In a kept copy, the folder that holds each carried version's scripts, as `<version>/<path>`, and the file that says when each stopped being served, `null` for the one the publish serves.
+// - In a kept copy, the folder that holds each script, as `<version>/<path>`, and the file that says when each of those copies stopped being served, `null` for one the publish serves.
 const KEPT_SCRIPTS_FOLDER
 	= 'scripts';
 
 const KEPT_SCRIPTS_FILE
 	= 'scripts.json';
 
-// - How long a version's scripts are published again after they stop being served: one day, in milliseconds.
+// - How long a copy of a script is published again after it stops being served: one day, in milliseconds.
 const CARRIED_SCRIPTS_LIFETIME_MILLISECONDS
 	= 24 * 60 * 60 * 1000;
 
 // - Script calls that load a file from an address, for the bare-address warning.
 const LOADING_CALL_PATTERN
 	= /new Audio\(|new Image\(|\.src\s*=|fetch\(|import\(|src=|href=/;
+
+// - What a script holds when it brings in another as it runs: an import of either kind, an export from another module, or the start of a worker. A mention in a comment counts too, which only keeps that script with the ones that move together.
+const BRINGS_IN_PATTERN
+	= /\bimport(?:Scripts)?\b|\bfrom\s*["'`]|\bnew\s+(?:Shared)?Worker\b/;
+
+// - What a script holds when it can work out an address from its own, with no "./" to show it: a worker's `importScripts`, or a module's `import.meta`.
+const OWN_FOLDER_PATTERN
+	= /\bimportScripts\b|\bimport\.meta\b/;
+
+// - The start of a relative address written in a script, up to its end or to the part the script works out as it runs.
+const RELATIVE_ADDRESS_PATTERN
+	= /["'`](\.\.?\/[^"'`$\n]{0,300})/g;
+
+// - The end of a script's name, wherever a script writes one. A name that goes on, such as "game.js.map" or "words.json", is another file's.
+const SCRIPT_NAME_END_PATTERN
+	= /\.m?js(?![\w.-])/g;
+
+// - How far back from a script name's end its address is read, in letters.
+const LONGEST_SCRIPT_ADDRESS
+	= 300;
 // #endregion
 
 
@@ -149,6 +169,13 @@ function listFiles(folder, prefix = '')
 			? listFiles(join(folder, entry.name), sitePath)
 			: [sitePath];
 	});
+}
+
+// Copies a file to a path, making the folders it stands in.
+function copyInto(fromPath, toPath)
+{
+	mkdirSync(dirname(toPath), {recursive: true});
+	copyFileSync(fromPath, toPath);
 }
 
 // Turns an address written in a file into the site path it names, or nothing when it names no local file.
@@ -225,6 +252,68 @@ function versionedAddress(sitePath, version, address = '')
 		= partsOfAddress(address);
 
 	return `/${VERSION_FOLDER}/${version}${rootAddressOf(sitePath)}${query ? '?' + query : ''}${fragment ? '#' + fragment : ''}`;
+}
+
+// Finds which of the site's scripts one script names, by any address its text holds.
+// - An address names a script when its folders and name end the script's own path, whatever comes before them, since a script may join the front of an address on as it runs. It is read back to the last quote, and to the last space too, so a name with a space in it and a name in the middle of a sentence are both found.
+// - A relative address names every script whose path starts with it, so one the script finishes as it runs, such as "./levels/" and a number, names each script it could reach. A script that works out addresses from its own names every script beside it and in the folders there.
+function findNamedScripts(text, fromFile, scripts)
+{
+	const named
+		= new Set();
+
+	for (const ending of text.matchAll(SCRIPT_NAME_END_PATTERN))
+	{
+		const nameEnd
+			= ending.index + ending[0].length;
+
+		const leadUp
+			= text.slice(Math.max(0, nameEnd - LONGEST_SCRIPT_ADDRESS), nameEnd);
+
+		for (const address of [leadUp.split(/["'`\n]/).pop(), leadUp.split(/["'`\s(=,]/).pop()])
+		{
+			const steps
+				= decodedOrAsWritten(address).split('/').filter((step) => step !== '' && step !== '.' && step !== '..');
+
+			for (const scriptPath of scripts)
+			{
+				if (steps.length > 0 && `/${scriptPath}`.endsWith(`/${steps.join('/')}`))
+				{
+					named.add(scriptPath);
+				}
+			}
+		}
+	}
+
+	const relativeAddresses
+		= [...text.matchAll(RELATIVE_ADDRESS_PATTERN)].map(([, address]) => decodedOrAsWritten(address));
+
+	for (const address of OWN_FOLDER_PATTERN.test(text) ? [...relativeAddresses, './'] : relativeAddresses)
+	{
+		const pathStart
+			= posix.join(posix.dirname(fromFile), address).replace(/^(\.\.?(\/|$))+/, '');
+
+		for (const scriptPath of scripts.filter((path) => path.startsWith(pathStart)))
+		{
+			named.add(scriptPath);
+		}
+	}
+
+	named.delete(fromFile);
+	return named;
+}
+
+// Gives an address with its URL encoding undone, or as it is written when it cannot be undone.
+function decodedOrAsWritten(address)
+{
+	try
+	{
+		return decodeURIComponent(address);
+	}
+	catch
+	{
+		return address;
+	}
 }
 
 // Reads one table the live site's `cachebust.js` holds, such as `FILE_VERSIONS`, or `empty` when the live site has none.
@@ -311,8 +400,7 @@ if (servedPaths.some((sitePath) => sitePath.split('/')[0] === VERSION_FOLDER))
 
 for (const sitePath of servedPaths)
 {
-	mkdirSync(dirname(join(stageFolder, sitePath)), {recursive: true});
-	copyFileSync(join(siteFolder, sitePath), join(stageFolder, sitePath));
+	copyInto(join(siteFolder, sitePath), join(stageFolder, sitePath));
 }
 
 // - The site's own stand-in `cachebust.js`, for local runs, is replaced by the real one below.
@@ -428,7 +516,7 @@ for (const sitePath of stampableHashedPaths.filter((path) => !manifestPaths.incl
 	hashSitePath(sitePath);
 }
 
-// 2. Each file keeps its live version while unchanged. The scripts move together: when any one of them changed, every one takes this deploy's version, so a module's relative imports stay within one folder.
+// 2. Each file keeps its live version while unchanged. The scripts that import, or that another script names, move together: when any one of them changed, every one of them takes this deploy's version, so a module's relative imports stay within one folder. A script that imports nothing, and that no other script names, keeps its own version, as any other file does.
 // - When the versions would outnumber the `_headers` rules left beside the site's own, the files of the oldest versions take this deploy's version too.
 const siteHeadersText
 	= existsSync(join(stageFolder, '_headers')) ? readFileSync(join(stageFolder, '_headers'), 'utf8') : '';
@@ -442,14 +530,32 @@ const foldedVersions
 const scriptPaths
 	= versionedPaths.filter(isScript);
 
-const scriptLiveVersions
-	= [...new Set(scriptPaths.map((sitePath) => liveVersions[sitePath]))];
+const scriptsMovingTogether
+	= new Set();
 
-const scriptsUnchanged
-	= scriptPaths.length > 0 && scriptLiveVersions.length === 1 && scriptLiveVersions[0] !== undefined && scriptPaths.every((sitePath) => liveHashes[sitePath] === fileHashes[sitePath]);
+for (const sitePath of scriptPaths)
+{
+	const text
+		= readFileSync(join(stageFolder, sitePath), 'utf8');
+
+	if (BRINGS_IN_PATTERN.test(text))
+	{
+		scriptsMovingTogether.add(sitePath);
+	}
+	for (const namedPath of findNamedScripts(text, sitePath, scriptPaths))
+	{
+		scriptsMovingTogether.add(namedPath);
+	}
+}
+
+const sharedLiveVersions
+	= [...new Set([...scriptsMovingTogether].map((sitePath) => liveVersions[sitePath]))];
+
+const sharedScriptsUnchanged
+	= sharedLiveVersions.length === 1 && sharedLiveVersions[0] !== undefined && [...scriptsMovingTogether].every((sitePath) => liveHashes[sitePath] === fileHashes[sitePath]);
 
 const versionsLikelyKept
-	= new Set([...versionedPaths.filter((sitePath) => !isScript(sitePath) && !manifestPaths.includes(sitePath) && !stylesheetPaths.includes(sitePath)).map(keptVersionOf), ...(scriptsUnchanged ? scriptLiveVersions : []), ...[...manifestPaths, ...stylesheetPaths].map((sitePath) => liveVersions[sitePath]).filter(Boolean), COMMIT]);
+	= new Set([...versionedPaths.filter((sitePath) => !scriptsMovingTogether.has(sitePath) && !manifestPaths.includes(sitePath) && !stylesheetPaths.includes(sitePath)).map(keptVersionOf), ...(sharedScriptsUnchanged ? sharedLiveVersions : []), ...[...manifestPaths, ...stylesheetPaths].map((sitePath) => liveVersions[sitePath]).filter(Boolean), COMMIT]);
 
 const keptOldVersions
 	= [...liveVersionOrder.filter((version) => versionsLikelyKept.has(version)), ...[...versionsLikelyKept].filter((version) => !liveVersionOrder.includes(version) && version !== COMMIT)];
@@ -462,8 +568,8 @@ for (const version of keptOldVersions.slice(0, Math.max(0, keptOldVersions.lengt
 for (const sitePath of versionedPaths.filter((path) => !manifestPaths.includes(path) && !stylesheetPaths.includes(path)))
 {
 	fileVersions[sitePath]
-		= isScript(sitePath)
-			? (scriptsUnchanged && !foldedVersions.has(scriptLiveVersions[0]) ? scriptLiveVersions[0] : COMMIT)
+		= scriptsMovingTogether.has(sitePath)
+			? (sharedScriptsUnchanged && !foldedVersions.has(sharedLiveVersions[0]) ? sharedLiveVersions[0] : COMMIT)
 			: keptVersionOf(sitePath);
 }
 
@@ -510,41 +616,58 @@ fileHashes[RUNTIME_FILE]
 // 5. Each versioned file is published again in its version folder, beside its copy at its plain address.
 for (const [sitePath, version] of Object.entries(fileVersions))
 {
-	const versionedPath
-		= join(stageFolder, VERSION_FOLDER, version, sitePath);
-
-	mkdirSync(dirname(versionedPath), {recursive: true});
-	copyFileSync(join(stageFolder, sitePath), versionedPath);
+	copyInto(join(stageFolder, sitePath), join(stageFolder, VERSION_FOLDER, version, sitePath));
 }
 
-// 6. The scripts of each version the site served in the last day are published again in their version folders, since a page left open across a publish still names that version in its import map and its scripts' relative imports, so it still loads each module it imports later.
-// - The last publish's kept copy holds those scripts, and when each version stopped being served. The version it served stops now, unless this publish serves it still.
+// 6. Each copy of a script the site served in the last day is published again in its version folder, since a page left open across a publish still names that version in its import map and its scripts' relative imports, so it still loads each script it asks for later.
+// - The last publish's kept copy holds those scripts, and when each copy stopped being served. A copy it served stops now, unless this publish serves it still.
 // - The newest are carried first. A version that shares no folder with this publish needs a `_headers` rule of its own, so only as many are carried as the rules leave room for.
-const scriptVersion
-	= scriptPaths.length > 0 ? fileVersions[scriptPaths[0]] : undefined;
+const servedScripts
+	= scriptPaths.map((sitePath) => `${fileVersions[sitePath]}/${sitePath}`);
 
 const publishTime
 	= Date.now();
 
-// - A version the kept copy names becomes a folder name, so only a plain name of letters and digits whose scripts the kept copy holds is taken.
+const keptScriptsFolder
+	= join(KEPT_FOLDER, KEPT_SCRIPTS_FOLDER);
+
 const keptScriptTimes
-	= Object.entries(readKeptTable(KEPT_SCRIPTS_FILE))
-		.filter(([version]) => isVersionName(version) && version !== scriptVersion && existsSync(join(KEPT_FOLDER, KEPT_SCRIPTS_FOLDER, version)))
-		.map(([version, stoppedAt]) => [version, stoppedAt === null ? publishTime : Date.parse(stoppedAt)])
+	= readKeptTable(KEPT_SCRIPTS_FILE);
+
+// - When a kept script stopped being served. A kept copy may name a whole version in place of each script in its folder.
+function stoppedTimeOf(keptScript)
+{
+	const stoppedAt
+		= [keptScript, keptScript.split('/')[0]].map((name) => keptScriptTimes[name]).find((time) => time !== undefined);
+
+	return stoppedAt === null ? publishTime : Date.parse(stoppedAt);
+}
+
+// - A version the kept copy names becomes a folder name, so only a plain name of letters and digits is taken.
+const carriableScripts
+	= (KEPT_FOLDER !== '' && existsSync(keptScriptsFolder) ? listFiles(keptScriptsFolder) : [])
+		.filter((keptScript) => isVersionName(keptScript.split('/')[0]) && !servedScripts.includes(keptScript))
+		.map((keptScript) => [keptScript, stoppedTimeOf(keptScript)])
 		.filter(([, stoppedTime]) => publishTime - stoppedTime < CARRIED_SCRIPTS_LIFETIME_MILLISECONDS)
 		.sort(([, earlierTime], [, laterTime]) => laterTime - earlierTime);
 
-// - When each carried version stopped being served, as the kept copy will say it.
+// - When each carried script stopped being served, as the kept copy will say it.
 const carriedScriptTimes
 	= {};
+
+const carriedVersions
+	= new Set();
 
 let freeRuleCount
 	= Math.max(0, versionLimit - versionOrder.length);
 
-for (const [version, stoppedTime] of keptScriptTimes)
+for (const [keptScript, stoppedTime] of carriableScripts)
 {
+	const version
+		= keptScript.split('/')[0];
+
 	const needsOwnRule
-		= !versionOrder.includes(version);
+		= !versionOrder.includes(version) && !carriedVersions.has(version);
 
 	if (needsOwnRule && freeRuleCount === 0)
 	{
@@ -555,14 +678,11 @@ for (const [version, stoppedTime] of keptScriptTimes)
 		freeRuleCount--;
 	}
 
-	// - A file this publish already holds at the same address stays as it is.
-	cpSync(join(KEPT_FOLDER, KEPT_SCRIPTS_FOLDER, version), join(stageFolder, VERSION_FOLDER, version), {recursive: true, force: false});
-	carriedScriptTimes[version]
+	copyInto(join(keptScriptsFolder, keptScript), join(stageFolder, VERSION_FOLDER, keptScript));
+	carriedVersions.add(version);
+	carriedScriptTimes[keptScript]
 		= new Date(stoppedTime).toISOString();
 }
-
-const carriedVersions
-	= Object.keys(carriedScriptTimes);
 
 // - This publish's kept copy holds the scripts it carried, and its own scripts, which it serves from now on.
 if (NEXT_KEPT_FOLDER !== '')
@@ -570,20 +690,12 @@ if (NEXT_KEPT_FOLDER !== '')
 	rmSync(NEXT_KEPT_FOLDER, {recursive: true, force: true});
 	mkdirSync(NEXT_KEPT_FOLDER, {recursive: true});
 
-	for (const version of carriedVersions)
+	for (const script of [...Object.keys(carriedScriptTimes), ...servedScripts])
 	{
-		cpSync(join(KEPT_FOLDER, KEPT_SCRIPTS_FOLDER, version), join(NEXT_KEPT_FOLDER, KEPT_SCRIPTS_FOLDER, version), {recursive: true});
-	}
-	for (const sitePath of scriptPaths)
-	{
-		const keptPath
-			= join(NEXT_KEPT_FOLDER, KEPT_SCRIPTS_FOLDER, scriptVersion, sitePath);
-
-		mkdirSync(dirname(keptPath), {recursive: true});
-		copyFileSync(join(stageFolder, VERSION_FOLDER, scriptVersion, sitePath), keptPath);
+		copyInto(join(stageFolder, VERSION_FOLDER, script), join(NEXT_KEPT_FOLDER, KEPT_SCRIPTS_FOLDER, script));
 	}
 
-	writeFileSync(join(NEXT_KEPT_FOLDER, KEPT_SCRIPTS_FILE), JSON.stringify({...carriedScriptTimes, ...(scriptVersion === undefined ? {} : {[scriptVersion]: null})}));
+	writeFileSync(join(NEXT_KEPT_FOLDER, KEPT_SCRIPTS_FILE), JSON.stringify({...carriedScriptTimes, ...Object.fromEntries(servedScripts.map((script) => [script, null]))}));
 }
 
 // 7. Pages are stamped last, since they name everything else, the runtime file included.
@@ -622,7 +734,7 @@ function findFirstTag(text, tagPattern)
 
 // Gives a page that runs module scripts an import map, which points every script the site serves at its versioned copy.
 // - A module names the modules it imports inside its own code, such as `import {x} from './y.js'`, where no page attribute carries a version.
-// - The browser looks each imported address up in the page's import map, so an import by a plain address loads the versioned file, and a module the page also loads by its versioned `src` stays one module. A relative import from inside a versioned module already stays in its version folder, since the scripts share one version.
+// - The browser looks each imported address up in the page's import map, so an import by a plain address loads the versioned file, and a module the page also loads by its versioned `src` stays one module. A relative import from inside a versioned module already stays in its version folder, since a script shares one version with each script it names.
 // - The map goes just before the first thing on the page that can start loading a module: its first script of any kind, since a script can preload or import a module as it runs, or its first module preload. A browser that reads only one import map, such as Firefox, ignores a map that arrives after a module has started loading.
 // - A page that already has an import map keeps its own, with a warning, since the browser takes the first map it meets.
 function addModuleImportMap(sitePath)
@@ -681,7 +793,7 @@ const siteHeaders
 	= siteHeadersText.trim() !== '' ? siteHeadersText.trimEnd() + '\n\n' : '';
 
 const versionHeaders
-	= [...versionOrder, ...carriedVersions.filter((version) => !versionOrder.includes(version))].map((version) => `/${VERSION_FOLDER}/${version}/*\n  Cache-Control: public, max-age=${STAMPED_FILE_LIFETIME_SECONDS}, immutable\n  CDN-Cache-Control: public, max-age=${STAMPED_FILE_EDGE_LIFETIME_SECONDS}`).join('\n\n');
+	= [...new Set([...versionOrder, ...carriedVersions])].map((version) => `/${VERSION_FOLDER}/${version}/*\n  Cache-Control: public, max-age=${STAMPED_FILE_LIFETIME_SECONDS}, immutable\n  CDN-Cache-Control: public, max-age=${STAMPED_FILE_EDGE_LIFETIME_SECONDS}`).join('\n\n');
 
 writeFileSync(join(stageFolder, '_headers'), `${siteHeaders}# Versioned files: each lives at /${VERSION_FOLDER}/<version>/<path>, which changes whenever its content does, so browsers can keep it for a year, while Cloudflare's edge keeps it for minutes, healing any copy taken mid-deploy. A file at its plain address keeps only the short lifetime Cloudflare gives a file no rule names.\n${versionHeaders}\n`);
 
@@ -710,7 +822,7 @@ for (const sitePath of servedPaths.filter((path) => path.endsWith('.js') || path
 			const isMarkupAttribute
 				= new RegExp(`(src|href|poster)=["']${escapedAddress}["']`).test(line);
 
-			// - A script's relative import of another script resolves inside its own version folder, since the importing module runs from there and the site's scripts move together.
+			// - A script's relative import of another script resolves inside its own version folder, since the importing module runs from there and moves together with each script it names.
 			const isRelativeScriptImport
 				= sitePath.endsWith('.js') && /^\.\.?\//.test(address) && /\.m?js$/.test(target ?? '') && new RegExp(`import\\(\\s*["'\`]${escapedAddress}["'\`]`).test(line);
 
@@ -730,7 +842,7 @@ for (const sitePath of servedPaths.filter((path) => path.endsWith('.js') || path
 const keptCount
 	= Object.values(fileVersions).filter((version) => version !== COMMIT).length;
 
-console.log(`Stamped ${Object.keys(fileHashes).length} files and ${stampedReferenceCount} references with commit ${COMMIT}: ${keptCount} kept their live versions, ${Object.keys(fileVersions).length - keptCount} took this deploy's, across ${versionOrder.length} version folders${foldedVersions.size > 0 ? `, after folding ${foldedVersions.size} of the oldest into this deploy's` : ''}${carriedVersions.length > 0 ? `, and carried the scripts of ${carriedVersions.length} earlier version${carriedVersions.length === 1 ? '' : 's'}: ${carriedVersions.join(', ')}` : ''}.`);
+console.log(`Stamped ${Object.keys(fileHashes).length} files and ${stampedReferenceCount} references with commit ${COMMIT}: ${keptCount} kept their live versions, ${Object.keys(fileVersions).length - keptCount} took this deploy's, across ${versionOrder.length} version folders${foldedVersions.size > 0 ? `, after folding ${foldedVersions.size} of the oldest into this deploy's` : ''}${carriedVersions.size > 0 ? `, and carried ${Object.keys(carriedScriptTimes).length} script${Object.keys(carriedScriptTimes).length === 1 ? '' : 's'} of ${carriedVersions.size} earlier version${carriedVersions.size === 1 ? '' : 's'}: ${[...carriedVersions].join(', ')}` : ''}.`);
 for (const warning of warnings)
 {
 	console.log(`::warning::${warning}`);
